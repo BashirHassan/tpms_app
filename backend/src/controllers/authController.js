@@ -17,6 +17,7 @@ const bcrypt = require('bcrypt');
 const jwt = require('jsonwebtoken');
 const { v4: uuidv4 } = require('uuid');
 const { query, transaction } = require('../db/database');
+const { findStaffByEmail, assertEmailAvailable, normaliseEmail } = require('../services/staffAccounts');
 const { NotFoundError, ValidationError, AuthenticationError, AuthorizationError, ConflictError } = require('../utils/errors');
 const { isFeatureEnabled } = require('../middleware/featureToggle');
 const emailService = require('../services/emailService');
@@ -373,17 +374,56 @@ const staffLogin = async (req, res, next) => {
     // Get resolved institution from subdomain (set by subdomainResolver middleware)
     const resolvedInstitution = req.subdomainInstitution;
 
-    // Find user with institution info
-    const [user] = await query(
-      `SELECT u.*, i.name as institution_name, i.status as institution_status,
-              i.subdomain as institution_subdomain, i.public_id as institution_public_id
-       FROM users u
-       LEFT JOIN institutions i ON u.institution_id = i.id
-       WHERE u.email = ?`,
-      [email.toLowerCase()]
-    );
+    // The same email can belong to accounts in several institutions: take the one
+    // for the site being used (a super admin may use any site)
+    const { user, elsewhere } = await findStaffByEmail(email, resolvedInstitution);
 
     if (!user) {
+      if (!elsewhere) {
+        throw new AuthenticationError('Invalid email or password');
+      }
+
+      // 🔒 SECURITY: an account exists, but not for this site
+      if (!resolvedInstitution && elsewhere.institution_status && elsewhere.institution_status !== 'active') {
+        // A suspended institution's site no longer resolves - say why, as before
+        throw new AuthenticationError('Your institution is inactive');
+      }
+      if (!resolvedInstitution) {
+        // Regular users MUST login via a valid subdomain
+        await logAuthEvent({
+          institution_id: elsewhere.institution_id,
+          user_id: elsewhere.id,
+          user_type: 'staff',
+          action: 'login_failed',
+          details: { reason: 'no_subdomain', attempted_subdomain: req.subdomain || 'none' },
+          ip_address: req.ip,
+          user_agent: req.headers['user-agent'],
+        });
+        throw new AuthenticationError('Please access via your institution\'s subdomain');
+      }
+
+      // Log security event - attempted login via a subdomain where they have no account
+      console.warn(
+        `[SECURITY] Subdomain login mismatch: User ${elsewhere.id} (institution: ${elsewhere.institution_id}) ` +
+        `attempted login via subdomain: ${resolvedInstitution.subdomain} (institution: ${resolvedInstitution.id})`
+      );
+
+      await logAuthEvent({
+        institution_id: elsewhere.institution_id,
+        user_id: elsewhere.id,
+        user_type: 'staff',
+        action: 'login_failed',
+        details: {
+          reason: 'subdomain_mismatch',
+          user_institution: elsewhere.institution_id,
+          attempted_institution: resolvedInstitution.id,
+          attempted_subdomain: resolvedInstitution.subdomain,
+        },
+        ip_address: req.ip,
+        user_agent: req.headers['user-agent'],
+      });
+
+      // Return generic error to prevent info leakage (don't reveal user exists at other institution)
       throw new AuthenticationError('Invalid email or password');
     }
 
@@ -394,50 +434,6 @@ const staffLogin = async (req, res, next) => {
     // Super admin may not have an institution
     if (user.role !== ROLES.SUPER_ADMIN && user.institution_status !== 'active') {
       throw new AuthenticationError('Your institution is inactive');
-    }
-
-    // 🔒 SECURITY: Enforce subdomain-institution match for non-super_admin users
-    if (user.role !== ROLES.SUPER_ADMIN) {
-      // Regular users MUST login via a valid subdomain
-      if (!resolvedInstitution) {
-        await logAuthEvent({
-          institution_id: user.institution_id,
-          user_id: user.id,
-          user_type: 'staff',
-          action: 'login_failed',
-          details: { reason: 'no_subdomain', attempted_subdomain: req.subdomain || 'none' },
-          ip_address: req.ip,
-          user_agent: req.headers['user-agent'],
-        });
-        throw new AuthenticationError('Please access via your institution\'s subdomain');
-      }
-      
-      // Regular users MUST login via THEIR institution's subdomain
-      if (user.institution_id !== resolvedInstitution.id) {
-        // Log security event - attempted login via wrong subdomain
-        console.warn(
-          `[SECURITY] Subdomain login mismatch: User ${user.id} (institution: ${user.institution_id}) ` +
-          `attempted login via subdomain: ${resolvedInstitution.subdomain} (institution: ${resolvedInstitution.id})`
-        );
-        
-        await logAuthEvent({
-          institution_id: user.institution_id,
-          user_id: user.id,
-          user_type: 'staff',
-          action: 'login_failed',
-          details: {
-            reason: 'subdomain_mismatch',
-            user_institution: user.institution_id,
-            attempted_institution: resolvedInstitution.id,
-            attempted_subdomain: resolvedInstitution.subdomain,
-          },
-          ip_address: req.ip,
-          user_agent: req.headers['user-agent'],
-        });
-        
-        // Return generic error to prevent info leakage (don't reveal user exists at other institution)
-        throw new AuthenticationError('Invalid email or password');
-      }
     }
 
     const isPasswordValid = await verifyPassword(password, user.password_hash);
@@ -875,13 +871,12 @@ const updateProfile = async (req, res, next) => {
           throw new ValidationError('Incorrect password');
         }
 
-        const [existing] = await query(
-          'SELECT id FROM users WHERE email = ? AND id != ?',
-          [email, user.id]
-        );
-        if (existing) {
-          throw new ValidationError('Email already in use by another account');
-        }
+        await assertEmailAvailable({
+          email,
+          role: user.role,
+          institutionId: user.institution_id,
+          excludeUserId: user.id,
+        });
       }
 
       const updates = [];
@@ -893,7 +888,7 @@ const updateProfile = async (req, res, next) => {
       }
       if (email) {
         updates.push('email = ?');
-        params.push(email);
+        params.push(normaliseEmail(email));
       }
       if (phone !== undefined) {
         updates.push('phone = ?');
@@ -1012,11 +1007,8 @@ const register = async (req, res, next) => {
     // public_id by requireInstitutionAccess) - never from the request body.
     const targetInstitutionId = role === ROLES.SUPER_ADMIN ? null : parseInt(institutionId);
 
-    // Check if email already exists globally
-    const [existing] = await query('SELECT id FROM users WHERE email = ?', [email.toLowerCase()]);
-    if (existing) {
-      throw new ConflictError('A user with this email already exists');
-    }
+    // Unique within the institution; a super admin's email is unique system-wide
+    await assertEmailAvailable({ email, role, institutionId: targetInstitutionId });
 
     // Generate a simple numeric password (8 digits)
     const generatedPassword = generateRandomPassword();
@@ -1247,8 +1239,8 @@ const updateUser = async (req, res, next) => {
 
     // Check user exists - super_admin can also update other super_admins (NULL institution_id)
     const existingQuery = isSuperAdmin
-      ? 'SELECT id, role FROM users WHERE id = ? AND (institution_id = ? OR role = ?)'
-      : 'SELECT id, role FROM users WHERE id = ? AND institution_id = ?';
+      ? 'SELECT id, role, email, institution_id FROM users WHERE id = ? AND (institution_id = ? OR role = ?)'
+      : 'SELECT id, role, email, institution_id FROM users WHERE id = ? AND institution_id = ?';
     
     const existingParams = isSuperAdmin
       ? [parseInt(id), parseInt(institutionId), ROLES.SUPER_ADMIN]
@@ -1265,16 +1257,32 @@ const updateUser = async (req, res, next) => {
       throw new ValidationError('Only super admins can update other super admins');
     }
 
-    // Check email uniqueness if changing email
+    // 🔒 SECURITY: a role change must never be a way to gain privilege
+    const roleChanges = !!data.role && data.role !== existing.role;
+    if (data.role === ROLES.SUPER_ADMIN && req.user.role !== ROLES.SUPER_ADMIN) {
+      throw new AuthorizationError('Only super admins can make a user a super admin');
+    }
+    if (roleChanges && Number(id) === Number(req.user.id)) {
+      throw new ValidationError('You cannot change your own role');
+    }
+
+    // A new email, or a new role (becoming super admin widens the rule), must still be free
+    if (data.email || (data.role && data.role !== existing.role)) {
+      await assertEmailAvailable({
+        email: data.email || existing.email,
+        role: data.role || existing.role,
+        // Where the account will end up (a demoted super admin joins the edited institution)
+        institutionId: existing.role === ROLES.SUPER_ADMIN && roleChanges ? parseInt(institutionId) : existing.institution_id,
+        excludeUserId: parseInt(id),
+      });
+    }
     if (data.email) {
-      const [emailConflict] = await query(
-        'SELECT id FROM users WHERE email = ? AND id != ?',
-        [data.email.toLowerCase(), parseInt(id)]
-      );
-      if (emailConflict) {
-        throw new ConflictError('Email already in use');
-      }
-      data.email = data.email.toLowerCase();
+      data.email = normaliseEmail(data.email);
+    }
+    // A super admin belongs to no institution; anyone else belongs to the one being edited
+    if (roleChanges) {
+      if (data.role === ROLES.SUPER_ADMIN) data.institution_id = null;
+      else if (existing.role === ROLES.SUPER_ADMIN) data.institution_id = parseInt(institutionId);
     }
 
     // Build update query
@@ -1396,30 +1404,16 @@ const forgotPassword = async (req, res, next) => {
       message: 'If an account with that email exists, a password reset link has been sent.',
     };
 
-    // Find user by email
-    const [user] = await query(
-      `SELECT u.*, i.status as institution_status 
-       FROM users u
-       LEFT JOIN institutions i ON u.institution_id = i.id
-       WHERE u.email = ?`,
-      [email.toLowerCase()]
-    );
+    // The account for the site being used (a super admin may use any site)
+    const { user, elsewhere } = await findStaffByEmail(email, resolvedInstitution);
 
-    if (!user || user.status !== 'active') {
-      return res.json(successResponse);
-    }
-
-    if (user.role !== ROLES.SUPER_ADMIN && user.institution_status !== 'active') {
-      return res.json(successResponse);
-    }
-
-    // 🔒 SECURITY: Enforce subdomain match for non-super_admin users
-    if (user.role !== ROLES.SUPER_ADMIN) {
-      if (!resolvedInstitution || user.institution_id !== resolvedInstitution.id) {
-        // Log the attempt but return success to prevent enumeration
+    if (!user) {
+      // 🔒 SECURITY: log an attempt for an account held at another institution, but
+      // return success to prevent email enumeration - and send nothing
+      if (elsewhere && elsewhere.status === 'active' && elsewhere.institution_status === 'active') {
         await logAuthEvent({
-          institution_id: user.institution_id,
-          user_id: user.id,
+          institution_id: elsewhere.institution_id,
+          user_id: elsewhere.id,
           user_type: 'staff',
           action: 'password_reset_subdomain_mismatch',
           details: {
@@ -1429,9 +1423,16 @@ const forgotPassword = async (req, res, next) => {
           ip_address: req.ip,
           user_agent: req.headers['user-agent'],
         });
-        // Return success to prevent email enumeration - don't actually send email
-        return res.json(successResponse);
       }
+      return res.json(successResponse);
+    }
+
+    if (user.status !== 'active') {
+      return res.json(successResponse);
+    }
+
+    if (user.role !== ROLES.SUPER_ADMIN && user.institution_status !== 'active') {
+      return res.json(successResponse);
     }
 
     const isSuperAdmin = user.role === ROLES.SUPER_ADMIN;

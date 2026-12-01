@@ -20,6 +20,12 @@ const express = require('express');
 const router = express.Router();
 const bcrypt = require('bcrypt');
 const { query, transaction } = require('../db/database');
+const { assertEmailAvailable, normaliseEmail } = require('../services/staffAccounts');
+
+// Roles are compared exactly in code but case-insensitively by the database ENUM,
+// so anything but these exact strings is refused
+const STAFF_ROLES = ['super_admin', 'head_of_teaching_practice', 'supervisor', 'field_monitor'];
+const EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 const { authenticate } = require('../middleware/auth');
 const { isSuperAdmin } = require('../middleware/rbac');
 const emailQueueService = require('../services/emailQueueService');
@@ -252,16 +258,21 @@ router.post(
         return res.status(400).json({ success: false, message: 'Role is required' });
       }
       
+      if (!STAFF_ROLES.includes(role)) {
+        return res.status(400).json({ success: false, message: 'Unknown role' });
+      }
+
       // Non-super_admin users must have an institution
       if (role !== 'super_admin' && !institution_id) {
         return res.status(400).json({ success: false, message: 'Institution is required for non-super_admin users' });
       }
 
-      // Check if email already exists
-      const existingUsers = await query('SELECT id FROM users WHERE email = ?', [email.toLowerCase()]);
-      if (existingUsers.length > 0) {
-        return res.status(409).json({ success: false, message: 'A user with this email already exists' });
-      }
+      // Unique within the institution; a super admin's email is unique system-wide
+      await assertEmailAvailable({
+        email,
+        role,
+        institutionId: role === 'super_admin' ? null : parseInt(institution_id),
+      });
 
       // Verify institution exists if provided
       if (institution_id) {
@@ -353,17 +364,37 @@ router.put(
 
       const existingUser = users[0];
 
+      if (role !== undefined && !STAFF_ROLES.includes(role)) {
+        return res.status(400).json({ success: false, message: 'Unknown role' });
+      }
+      if (email !== undefined && (typeof email !== 'string' || !EMAIL_PATTERN.test(email.trim()))) {
+        return res.status(400).json({ success: false, message: 'Valid email is required' });
+      }
+
       // Prevent self-demotion
       if (existingUser.id === req.user.id && role && role !== existingUser.role) {
         return res.status(400).json({ success: false, message: 'You cannot change your own role' });
       }
 
-      // Check email uniqueness if changed
-      if (email && email.toLowerCase() !== existingUser.email) {
-        const emailCheck = await query('SELECT id FROM users WHERE email = ? AND id != ?', [email.toLowerCase(), parseInt(id)]);
-        if (emailCheck.length > 0) {
-          return res.status(409).json({ success: false, message: 'A user with this email already exists' });
-        }
+      // Changing the email, role or institution must leave the email free where the account ends up
+      const nextRole = role !== undefined ? role : existingUser.role;
+      const nextInstitutionId =
+        nextRole === 'super_admin'
+          ? null
+          : institution_id !== undefined
+            ? parseInt(institution_id) || null
+            : existingUser.institution_id;
+      if (nextRole !== 'super_admin' && !nextInstitutionId) {
+        return res.status(400).json({ success: false, message: 'Institution is required for non-super_admin users' });
+      }
+      const emailChanged = !!email && normaliseEmail(email) !== normaliseEmail(existingUser.email);
+      if (emailChanged || nextRole !== existingUser.role || nextInstitutionId !== existingUser.institution_id) {
+        await assertEmailAvailable({
+          email: email || existingUser.email,
+          role: nextRole,
+          institutionId: nextInstitutionId,
+          excludeUserId: existingUser.id,
+        });
       }
 
       // Build update query dynamically
@@ -371,12 +402,13 @@ router.put(
       const params = [];
 
       if (name !== undefined) { updates.push('name = ?'); params.push(name); }
-      if (email !== undefined) { updates.push('email = ?'); params.push(email.toLowerCase()); }
+      if (email !== undefined) { updates.push('email = ?'); params.push(normaliseEmail(email)); }
       if (phone !== undefined) { updates.push('phone = ?'); params.push(phone || null); }
       if (role !== undefined) { updates.push('role = ?'); params.push(role); }
-      if (institution_id !== undefined) { 
-        updates.push('institution_id = ?'); 
-        params.push(role === 'super_admin' ? null : (institution_id ? parseInt(institution_id) : null)); 
+      // Written together with the role, using the same resolved value that was checked
+      if (role !== undefined || institution_id !== undefined) {
+        updates.push('institution_id = ?');
+        params.push(nextInstitutionId);
       }
       if (rank_id !== undefined) { updates.push('rank_id = ?'); params.push(rank_id ? parseInt(rank_id) : null); }
       if (faculty_id !== undefined) { updates.push('faculty_id = ?'); params.push(faculty_id ? parseInt(faculty_id) : null); }

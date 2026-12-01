@@ -10,6 +10,7 @@
  */
 
 const pool = require('../db/connection');
+const { assertEmailAvailable } = require('./staffAccounts');
 const bcrypt = require('bcrypt');
 const crypto = require('crypto');
 const { encrypt } = require('./encryptionService');
@@ -294,6 +295,14 @@ class InstitutionProvisioningService {
       password,
       phone,
     } = adminData;
+
+    // A new institution has no users yet, but a super admin's email is reserved system-wide
+    await assertEmailAvailable({
+      email,
+      role: 'head_of_teaching_practice',
+      institutionId,
+      run: async (sql, params) => (await connection.query(sql, params))[0],
+    });
 
     // Hash password
     const password_hash = await bcrypt.hash(password, 10);

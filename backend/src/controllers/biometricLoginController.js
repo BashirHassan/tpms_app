@@ -21,6 +21,7 @@
 
 const { z } = require('zod');
 const { query } = require('../db/database');
+const { findStaffByEmail } = require('../services/staffAccounts');
 const { ValidationError, NotFoundError } = require('../utils/errors');
 const webauthnService = require('../services/webauthnService');
 const {
@@ -89,13 +90,8 @@ async function consumeChallenge(userId, challengeType) {
  * and must respond with the generic BIOMETRIC_UNAVAILABLE shape.
  */
 async function resolveStaffForBiometricLogin(req, email) {
-  const [user] = await query(
-    `SELECT u.*, i.status as institution_status, i.subdomain as institution_subdomain
-     FROM users u
-     LEFT JOIN institutions i ON u.institution_id = i.id
-     WHERE u.email = ?`,
-    [email.toLowerCase()]
-  );
+  // The account for the site being used - the same email may exist elsewhere
+  const { user } = await findStaffByEmail(email, req.subdomainInstitution);
 
   if (!user) return null;
   if (user.status !== 'active') return null;
