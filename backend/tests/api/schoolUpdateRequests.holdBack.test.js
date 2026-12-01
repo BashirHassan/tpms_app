@@ -7,6 +7,7 @@
 
 const {
   needsIndividualReview,
+  approvedRecordChange,
   holdBackForReview,
   keepNewestPerSchool,
 } = require('../../src/controllers/schoolUpdateRequestController');
@@ -87,5 +88,59 @@ describe('keepNewestPerSchool - schools with no institution link', () => {
     const { toApprove, skipped } = keepNewestPerSchool([legacy(3, 11), legacy(2, 11), legacy(1, 12)]);
     expect(toApprove.map((r) => r.id)).toEqual([3, 1]);
     expect(skipped.map((s) => s.id)).toEqual([2]);
+  });
+});
+
+describe('approved records - the reviewer is warned, the capturer never is', () => {
+  // Gombe town; 0.001 degrees of latitude is about 111 m
+  const location = (over = {}) => ({
+    proposed_latitude: 10.29,
+    proposed_longitude: 11.16,
+    current_latitude: 10.29,
+    current_longitude: 11.16,
+    location_updated_at: '2026-10-01T00:00:00Z',
+    ...over,
+  });
+  const principal = (over = {}) => ({
+    proposed_principal_name: 'MRS ADA OBI',
+    proposed_principal_phone: '08031234567',
+    current_principal_name: 'MR OLD HEAD',
+    current_principal_phone: '08000000000',
+    has_approved_record: 1,
+    ...over,
+  });
+
+  it('flags a location that moves an approved point, with the distance', () => {
+    const change = approvedRecordChange(location({ proposed_latitude: 10.291 }));
+    expect(change.distance_m).toBeGreaterThan(100);
+  });
+
+  it('does not flag recording the same spot again', () => {
+    expect(approvedRecordChange(location({ proposed_latitude: 10.29005 }))).toBeNull();
+  });
+
+  it('does not flag a school whose point was never approved', () => {
+    expect(approvedRecordChange(location({ location_updated_at: null, proposed_latitude: 10.4 }))).toBeNull();
+  });
+
+  it('flags principal details that differ from an approved record', () => {
+    expect(approvedRecordChange(principal())).toEqual({ distance_m: null });
+  });
+
+  it('does not flag the same principal (case and spacing aside) or an unapproved record', () => {
+    expect(
+      approvedRecordChange(principal({ current_principal_name: ' mrs ada obi ', current_principal_phone: '08031234567' }))
+    ).toBeNull();
+    expect(approvedRecordChange(principal({ has_approved_record: 0 }))).toBeNull();
+  });
+
+  it('holds a supervisor capture that would change an approved record out of bulk approval', () => {
+    const row = { id: 1, submitted_by_user_id: 9, capture_method: 'gps', risk_level: 'none', ...location({ proposed_latitude: 10.3 }) };
+    expect(needsIndividualReview(row)).toMatch(/approved record/);
+  });
+
+  it('leaves student corrections in bulk approval as before', () => {
+    const row = { id: 1, submitted_by_user_id: null, ...location({ proposed_latitude: 10.3 }) };
+    expect(needsIndividualReview(row)).toBeNull();
   });
 });

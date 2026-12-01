@@ -16,6 +16,7 @@ import {
   IconExternalLink,
   IconClock,
   IconClipboardCheck,
+  IconAlertTriangle,
 } from '@tabler/icons-react';
 import { schoolUpdateRequestsApi } from '../../api/schoolUpdateRequestsApi';
 import { sessionsApi } from '../../api';
@@ -693,6 +694,16 @@ export default function SchoolUpdateRequestsPage() {
       )}
 
       {/* Requests Table */}
+      {!isCaptureTab && requests.some((r) => r.changes_approved_record) && (
+        <div className="flex items-start gap-2 rounded-lg border border-amber-300 bg-amber-50 p-3 text-sm text-amber-900" role="status">
+          <IconAlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
+          <p>
+            {requests.filter((r) => r.changes_approved_record).length} request(s) on this page are for schools that already
+            have an approved record. Compare them before approving - bulk approval skips supervisor captures like these.
+          </p>
+        </div>
+      )}
+
       {!isCaptureTab && (
       <DataTable
         mobileCards
@@ -786,6 +797,15 @@ export default function SchoolUpdateRequestsPage() {
               <h3 className="text-sm font-medium text-gray-500 mb-2">School</h3>
               <p className="font-medium text-gray-900">{selectedRequest.school_name}</p>
               <RequestSourceBadges row={selectedRequest} showAccuracy />
+              {selectedRequest.changes_approved_record && (
+                <p className="mt-2 rounded-lg border border-amber-300 bg-amber-50 p-3 text-sm text-amber-900" role="alert">
+                  <strong>This school already has an approved record.</strong>{' '}
+                  {selectedRequest.approved_record_distance_m != null
+                    ? `The new point is ${Number(selectedRequest.approved_record_distance_m).toLocaleString()} m from the approved location. `
+                    : 'These principal details differ from the record. '}
+                  Compare them before approving - approving replaces the record.
+                </p>
+              )}
               {(selectedRequest.ward || selectedRequest.lga || selectedRequest.state) && (
                 <p className="text-sm text-gray-500">
                   {[selectedRequest.ward, selectedRequest.lga, selectedRequest.state].filter(Boolean).join(', ')}
@@ -1028,7 +1048,7 @@ export default function SchoolUpdateRequestsPage() {
         }}
         onConfirm={confirmApprove}
         title="Approve Update Request"
-        message={`Are you sure you want to approve this ${activeTab === 'principal' ? 'principal' : 'location'} update for ${approvingRequest?.school_name}? This will update the school record.`}
+        message={`${approvingRequest?.changes_approved_record ? 'WARNING: this school already has an approved record, and approving replaces it. ' : ''}Are you sure you want to approve this ${activeTab === 'principal' ? 'principal' : 'location'} update for ${approvingRequest?.school_name}? This will update the school record.`}
         confirmText="Approve"
         confirmVariant="primary"
         loading={processing}
@@ -1078,7 +1098,7 @@ export default function SchoolUpdateRequestsPage() {
           <div className="space-y-2">
             {approveAllPreview.held_for_review > 0 && (
               <p className="rounded-lg border border-amber-300 bg-amber-50 p-3 text-sm text-amber-900">
-                {approveAllPreview.held_for_review} supervisor capture{approveAllPreview.held_for_review === 1 ? '' : 's'} (high risk or typed-in coordinates) will be skipped - review and approve them individually.
+                {approveAllPreview.held_for_review} supervisor capture{approveAllPreview.held_for_review === 1 ? '' : 's'} (high risk, typed-in coordinates, or changing an approved record) will be skipped - review and approve them individually.
               </p>
             )}
             {approveAllPreview.superseded > 0 && (

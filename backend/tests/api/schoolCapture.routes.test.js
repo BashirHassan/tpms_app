@@ -31,6 +31,8 @@ const ADMIN_ROUTES = [
 
 const SUPERVISOR_ROUTES = [
   { path: '/:institutionId/school-capture/my-schools', method: 'get' },
+  { path: '/:institutionId/school-capture/my-schools/:assignmentId/capture', method: 'post' },
+  // Retired endpoints: still guarded, they only tell stale pages to reload
   { path: '/:institutionId/school-capture/my-schools/:assignmentId/location', method: 'post' },
   { path: '/:institutionId/school-capture/my-schools/:assignmentId/principal', method: 'post' },
 ];
@@ -98,8 +100,7 @@ describe('school-capture routes: validation is wired to the write endpoints', ()
     { path: '/:institutionId/school-capture/execute', method: 'post' },
     { path: '/:institutionId/school-capture/assignments/bulk', method: 'post' },
     { path: '/:institutionId/school-capture/assignments/:id', method: 'patch' },
-    { path: '/:institutionId/school-capture/my-schools/:assignmentId/location', method: 'post' },
-    { path: '/:institutionId/school-capture/my-schools/:assignmentId/principal', method: 'post' },
+    { path: '/:institutionId/school-capture/my-schools/:assignmentId/capture', method: 'post' },
   ])('$method $path has a validate() step before its handler', (route) => {
     const stack = layerFor(route).route.stack;
     // [..guards.., validate, handler]  -> the layer before the handler is the validator
@@ -127,29 +128,57 @@ describe('schemas', () => {
     expect(schemas.preview.safeParse({ body: { session_id: 1, scope: 'everything' } }).success).toBe(false);
   });
 
-  it('location: validates ranges and defaults the method to gps', () => {
-    const ok = schemas.submitLocation.safeParse({ body: { proposed_latitude: 10.29, proposed_longitude: 11.16 } });
+  const location = (over = {}) => ({
+    proposed_latitude: 10.29,
+    proposed_longitude: 11.16,
+    accuracy_meters: 6,
+    gps_samples: [{ latitude: 10.29, longitude: 11.16, accuracy_meters: 6 }],
+    proposed_ward: 'Akko',
+    proposed_address: 'Behind the central mosque',
+    ...over,
+  });
+  const principal = (over = {}) => ({ proposed_principal_name: 'mrs a. bello', proposed_principal_phone: '08031234567', ...over });
+  const parse = (body) => schemas.submitCapture.safeParse({ body });
+  const firstMessage = (result) => result.error.errors[0].message;
+
+  it('accepts a complete form and upper-cases the principal name', () => {
+    const ok = parse({ location: location(), principal: principal() });
     expect(ok.success).toBe(true);
-    expect(ok.data.body.capture_method).toBe('gps');
-    expect(schemas.submitLocation.safeParse({ body: { proposed_latitude: 91, proposed_longitude: 11 } }).success).toBe(false);
-    expect(schemas.submitLocation.safeParse({ body: { proposed_latitude: 10, proposed_longitude: 181 } }).success).toBe(false);
-    expect(
-      schemas.submitLocation.safeParse({ body: { proposed_latitude: 10, proposed_longitude: 11, capture_method: 'telepathy' } }).success
-    ).toBe(false);
+    expect(ok.data.body.principal.proposed_principal_name).toBe('MRS A. BELLO');
   });
 
-  it('principal: reuses the student rules (name length, Nigerian phone, upper-cased)', () => {
-    const ok = schemas.submitPrincipal.safeParse({
-      body: { proposed_principal_name: 'mrs a. bello', proposed_principal_phone: '08031234567' },
-    });
-    expect(ok.success).toBe(true);
-    expect(ok.data.body.proposed_principal_name).toBe('MRS A. BELLO');
-    expect(
-      schemas.submitPrincipal.safeParse({ body: { proposed_principal_name: 'Bo', proposed_principal_phone: '08031234567' } }).success
-    ).toBe(false);
-    expect(
-      schemas.submitPrincipal.safeParse({ body: { proposed_principal_name: 'Mrs Bello', proposed_principal_phone: '12345' } }).success
-    ).toBe(false);
+  it('accepts only the part the school still needs', () => {
+    expect(parse({ location: location() }).success).toBe(true);
+    expect(parse({ principal: principal() }).success).toBe(true);
+  });
+
+  it('refuses typed-in coordinates', () => {
+    const result = parse({ location: location({ capture_method: 'manual' }) });
+    expect(result.success).toBe(false);
+    expect(firstMessage(result)).toMatch(/Typed-in coordinates are not allowed/);
+  });
+
+  it.each(['accuracy_meters', 'gps_samples', 'proposed_ward', 'proposed_address'])('requires %s', (field) => {
+    const body = location();
+    delete body[field];
+    expect(parse({ location: body }).success).toBe(false);
+  });
+
+  it('does not accept blank text or an empty list of GPS readings', () => {
+    expect(parse({ location: location({ proposed_ward: '   ' }) }).success).toBe(false);
+    expect(parse({ location: location({ proposed_address: ' a ' }) }).success).toBe(false);
+    expect(parse({ location: location({ gps_samples: [] }) }).success).toBe(false);
+  });
+
+  it('validates coordinate ranges', () => {
+    expect(parse({ location: location({ proposed_latitude: 91 }) }).success).toBe(false);
+    expect(parse({ location: location({ proposed_longitude: 181 }) }).success).toBe(false);
+  });
+
+  it('requires both principal fields, with the student rules', () => {
+    expect(parse({ principal: principal({ proposed_principal_name: 'Bo' }) }).success).toBe(false);
+    expect(parse({ principal: principal({ proposed_principal_phone: '12345' }) }).success).toBe(false);
+    expect(parse({ principal: { proposed_principal_name: 'Mrs Bello' } }).success).toBe(false);
   });
 });
 

@@ -108,6 +108,14 @@ describe('mock-location / fake GPS tells', () => {
     expect(codes(result)).toContain('stale_readings');
   });
 
+  it('allows time to fill in the rest of the form after recording', () => {
+    const tenMinutes = jittered(5).map((s) => ({ ...s, timestamp: new Date(NOW.getTime() - 10 * 60000).toISOString() }));
+    const result = analyzeLocationSubmission(
+      honest({ samples: tenMinutes, latitude: tenMinutes[4].latitude, longitude: tenMinutes[4].longitude })
+    );
+    expect(codes(result)).not.toContain('stale_readings');
+  });
+
   it('flags readings stamped in the future (device clock changed)', () => {
     const future = jittered(5).map((s) => ({ ...s, timestamp: new Date(NOW.getTime() + 30 * 60000).toISOString() }));
     const result = analyzeLocationSubmission(honest({ samples: future, latitude: future[4].latitude, longitude: future[4].longitude }));

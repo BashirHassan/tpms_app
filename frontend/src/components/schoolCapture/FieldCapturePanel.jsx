@@ -86,9 +86,16 @@ export function RequestSourceBadges({ row, showAccuracy = false }) {
   const captured = row.source === 'supervisor';
   const manual = row.capture_method === 'manual';
   const accuracy = showAccuracy && row.accuracy_meters != null && row.accuracy_meters !== '';
-  if (!captured && !manual && !accuracy) return null;
+  const changesApproved = !!row.changes_approved_record;
+  if (!captured && !manual && !accuracy && !changesApproved) return null;
   return (
     <div className="flex flex-wrap gap-1 mt-1">
+      {changesApproved && (
+        <Badge variant="warning">
+          Already has an approved record
+          {row.approved_record_distance_m != null ? ` (${Number(row.approved_record_distance_m).toLocaleString()} m away)` : ''}
+        </Badge>
+      )}
       {captured && (
         <Badge variant="info">
           Captured by supervisor{row.submitted_by_name ? `: ${row.submitted_by_name}` : ''}

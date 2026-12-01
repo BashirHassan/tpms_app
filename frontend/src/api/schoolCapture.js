@@ -98,20 +98,16 @@ export const schoolCaptureApi = {
   getMySchools: (params = {}) => apiClient.get(`${getBasePath()}/my-schools`, { params }),
 
   /**
+   * The single capture form. Send `location` and/or `principal` - whichever the
+   * school's `location_required` / `principal_required` say; they are saved together.
+   * Coordinates must come from the device GPS; typed-in coordinates are refused.
    * @param {number} assignmentId
    * @param {Object} body
-   * @param {number} body.proposed_latitude
-   * @param {number} body.proposed_longitude
-   * @param {string|null} [body.proposed_ward]
-   * @param {string|null} [body.proposed_address]
-   * @param {number|null} [body.accuracy_meters] - required for 'gps' when the session sets a max accuracy
-   * @param {'gps'|'manual'} body.capture_method
-   * @param {string|null} [body.note] - required (>= 10 chars) when correcting an already-verified location
+   * @param {Object} [body.location] - { proposed_latitude, proposed_longitude, accuracy_meters, gps_samples,
+   *   client_timestamp, proposed_ward, proposed_address }
+   * @param {Object} [body.principal] - { proposed_principal_name, proposed_principal_phone }
    */
-  submitLocation: (assignmentId, body) => apiClient.post(`${getBasePath()}/my-schools/${assignmentId}/location`, body),
-
-  /** body: { proposed_principal_name, proposed_principal_phone } */
-  submitPrincipal: (assignmentId, body) => apiClient.post(`${getBasePath()}/my-schools/${assignmentId}/principal`, body),
+  submitCapture: (assignmentId, body) => apiClient.post(`${getBasePath()}/my-schools/${assignmentId}/capture`, body),
 };
 
 export default schoolCaptureApi;

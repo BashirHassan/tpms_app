@@ -11,6 +11,7 @@ const { insertEvents, recordEvent, requestContext } = require('../services/schoo
 const { NotFoundError, ValidationError, ConflictError } = require('../utils/errors');
 const { distanceMeters } = require('../utils/geo');
 const { normalizeOptionalLocationValue } = require('../utils/locationNormalizer');
+const { MIN_CORRECTION_DISTANCE_M } = require('./schoolPortalController');
 
 /**
  * How recently another institution must have moved the shared point for it to be
@@ -130,10 +131,49 @@ function reviewEvent(request, type, eventType, userId, extra = {}) {
  *     session's max-accuracy check altogether, so on its own it would be the
  *     easiest way past every other control.
  */
+/**
+ * Would approving this request change something already approved for the school?
+ * Capturers are never told about existing records, so this is the reviewer's warning.
+ *   location  - the school has an approved point and the new one is a real move away
+ *   principal - a principal record was approved before and these details differ
+ * Returns null, or { distance_m } (location only).
+ */
+function approvedRecordChange(request) {
+  if (request.proposed_latitude !== undefined && request.proposed_latitude !== null) {
+    if (!request.location_updated_at || request.current_latitude === null || request.current_latitude === undefined) return null;
+    const moved = distanceMeters(
+      Number(request.current_latitude),
+      Number(request.current_longitude),
+      Number(request.proposed_latitude),
+      Number(request.proposed_longitude)
+    );
+    return moved !== null && moved >= MIN_CORRECTION_DISTANCE_M ? { distance_m: Math.round(moved) } : null;
+  }
+  if (!Number(request.has_approved_record)) return null;
+  const text = (v) => String(v || '').trim().toUpperCase();
+  const same =
+    text(request.current_principal_name) === text(request.proposed_principal_name) &&
+    text(request.current_principal_phone) === text(request.proposed_principal_phone);
+  return same ? null : { distance_m: null };
+}
+
+/** The warning fields added to a listed request (only a pending one can still change anything). */
+function approvedRecordWarning(row) {
+  const change = row.status === 'pending' ? approvedRecordChange(row) : null;
+  return { changes_approved_record: !!change, approved_record_distance_m: change?.distance_m ?? null };
+}
+
+// Was any principal request ever approved for this master school? A yes/no only.
+const HAS_APPROVED_PRINCIPAL = `EXISTS (SELECT 1 FROM school_principal_update_requests ar
+               WHERE ar.master_school_id = ms.id AND ar.status = 'approved') as has_approved_record`;
+
 function needsIndividualReview(request) {
   if (request.risk_level === 'high') return 'Flagged high-risk capture - review it and approve it individually';
   if (request.submitted_by_user_id && request.capture_method === 'manual') {
     return 'Coordinates were typed in by the supervisor, not recorded by GPS - review it and approve it individually';
+  }
+  if (request.submitted_by_user_id && approvedRecordChange(request)) {
+    return 'This school already has an approved record that this would change - review it and approve it individually';
   }
   return null;
 }
@@ -260,10 +300,15 @@ async function bulkApprove(req, table, applyApproval) {
   const { admin_notes: adminNotes = null } = validation.data.body;
   const ids = [...new Set(validation.data.body.ids)];
 
+  // The school's current data comes along so changes to approved records can be spotted
+  const { extraColumns } = Object.values(APPROVE_ALL_SOURCES).find((s) => s.table === table);
   const requests = await query(
-    `SELECT * FROM ${table}
-     WHERE institution_id = ? AND status = 'pending' AND id IN (${ids.map(() => '?').join(', ')})
-     ORDER BY created_at DESC, id DESC`,
+    `SELECT r.*${extraColumns}
+     FROM ${table} r
+     LEFT JOIN institution_schools isv ON r.institution_school_id = isv.id
+     LEFT JOIN master_schools ms ON ms.id = COALESCE(isv.master_school_id, r.master_school_id)
+     WHERE r.institution_id = ? AND r.status = 'pending' AND r.id IN (${ids.map(() => '?').join(', ')})
+     ORDER BY r.created_at DESC, r.id DESC`,
     [instId, ...ids]
   );
 
@@ -322,7 +367,10 @@ const APPROVE_ALL_SOURCES = {
   principal: {
     table: 'school_principal_update_requests',
     searchColumns: ['ms.name', 'r.proposed_principal_name', 'r.contributor_name'],
-    extraColumns: '',
+    extraColumns: `,
+             ms.principal_name as current_principal_name,
+             ms.principal_phone as current_principal_phone,
+             ${HAS_APPROVED_PRINCIPAL}`,
     applyApproval: applyPrincipalApproval,
   },
   location: {
@@ -427,6 +475,7 @@ const getPrincipalRequests = async (req, res, next) => {
              ms.state, ms.lga, ms.ward,
              ms.principal_name as current_principal_name,
              ms.principal_phone as current_principal_phone,
+             ${HAS_APPROVED_PRINCIPAL},
              sess.name as session_name,
              u.name as reviewed_by_name,
              sub.name as submitted_by_name,
@@ -467,7 +516,7 @@ const getPrincipalRequests = async (req, res, next) => {
     sql += ' ORDER BY spur.created_at DESC LIMIT ? OFFSET ?';
     params.push(parseInt(limit), offset);
 
-    const requests = await query(sql, params);
+    const requests = (await query(sql, params)).map((row) => ({ ...row, ...approvedRecordWarning(row) }));
     const totalPages = Math.ceil(total / parseInt(limit));
 
     res.json({
@@ -499,6 +548,7 @@ const getPrincipalRequestById = async (req, res, next) => {
               ms.state, ms.lga, ms.ward,
               ms.principal_name as current_principal_name,
               ms.principal_phone as current_principal_phone,
+              ${HAS_APPROVED_PRINCIPAL},
               sess.name as session_name,
               u.name as reviewed_by_name,
              sub.name as submitted_by_name,
@@ -517,7 +567,7 @@ const getPrincipalRequestById = async (req, res, next) => {
       throw new NotFoundError('Request not found');
     }
 
-    res.json({ success: true, data: request });
+    res.json({ success: true, data: { ...request, ...approvedRecordWarning(request) } });
   } catch (error) {
     next(error);
   }
@@ -781,7 +831,7 @@ const getLocationRequests = async (req, res, next) => {
       const provenance = buildLocationProvenance(row, institutionId);
       // Never leak which institution moved the shared point - only when and how far
       const { location_updated_by_institution_id: _hidden, ...rest } = row;
-      return { ...rest, location_provenance: provenance };
+      return { ...rest, ...approvedRecordWarning(row), location_provenance: provenance };
     });
     const totalPages = Math.ceil(total / parseInt(limit));
 
@@ -841,6 +891,7 @@ const getLocationRequestById = async (req, res, next) => {
       success: true,
       data: {
         ...presented,
+        ...approvedRecordWarning(request),
         location_provenance: buildLocationProvenance(request, institutionId),
       },
     });
@@ -1050,6 +1101,7 @@ module.exports = {
   schemas,
   // Exposed for tests
   needsIndividualReview,
+  approvedRecordChange,
   holdBackForReview,
   keepNewestPerSchool,
   

@@ -27,7 +27,8 @@ const NIGERIA = { minLat: 4.0, maxLat: 14.0, minLng: 2.6, maxLng: 14.8 };
 const THRESHOLDS = {
   minSamples: 3, // fewer GPS readings than this is weak evidence of being on site
   sampleMatchM: 15, // submitted point must sit within this of a recorded reading
-  staleReadingMs: 5 * 60 * 1000, // newest reading older than this => not recorded just now
+  // The supervisor records the point and then fills in the rest of the form, so allow time for typing
+  staleReadingMs: 15 * 60 * 1000, // newest reading older than this => not recorded just now
   futureSkewMs: 2 * 60 * 1000, // readings from the future => device clock tampered with
   clientDriftMs: 5 * 60 * 1000, // device clock vs server clock
   farFromRecordMediumM: 1000,
@@ -141,7 +142,7 @@ function analyzeLocationSubmission(input) {
           flags.push(flag('clock_in_future', 'medium', 'GPS reading timestamps are in the future - the device clock was changed'));
         } else if (now.getTime() - newest > THRESHOLDS.staleReadingMs) {
           flags.push(
-            flag('stale_readings', 'medium', 'The GPS readings are more than 5 minutes older than the submission', {
+            flag('stale_readings', 'medium', 'The GPS readings are more than 15 minutes older than the submission', {
               minutes_old: Math.round((now.getTime() - newest) / 60000),
             })
           );

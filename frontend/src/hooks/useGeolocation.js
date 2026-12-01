@@ -20,6 +20,8 @@ export function useGeolocation({
   sampleWindowMs = 8000,
   maxSamples = 8,
   earlyStopAccuracyM = 15,
+  // How many readings to collect before a good-enough one may end sampling early
+  minSamples = 1,
 } = {}) {
   const [status, setStatus] = useState('idle'); // idle | sampling | ready | error | unsupported
   const [bestSample, setBestSample] = useState(null);
@@ -109,10 +111,9 @@ export function useGeolocation({
           setBestSample(sample);
         }
 
-        if (
-          bestSampleRef.current.accuracy_meters <= earlyStopAccuracyM ||
-          samplesRef.current >= maxSamples
-        ) {
+        const goodEnough =
+          bestSampleRef.current.accuracy_meters <= earlyStopAccuracyM && samplesRef.current >= minSamples;
+        if (goodEnough || samplesRef.current >= maxSamples) {
           finish();
         }
       },
@@ -140,7 +141,7 @@ export function useGeolocation({
     );
 
     timeoutIdRef.current = setTimeout(finish, sampleWindowMs);
-  }, [clearWatch, finish, sampleWindowMs, maxSamples, earlyStopAccuracyM]);
+  }, [clearWatch, finish, sampleWindowMs, maxSamples, earlyStopAccuracyM, minSamples]);
 
   useEffect(() => () => clearWatch(), [clearWatch]);
 

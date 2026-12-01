@@ -199,7 +199,7 @@ function SupervisorSchoolCapturePage() {
         <>
           <StatsGrid columns={4} className="!grid-cols-2">
             <StatsCard label="To do" value={(summary.not_started ?? 0) + (summary.in_progress ?? 0)} icon={IconPlayerPlay} tone="amber" subValue={`${summary.in_progress ?? 0} in progress`} />
-            <StatsCard label="Pending review" value={summary.pending ?? 0} icon={IconClock} tone="blue" />
+            <StatsCard label="Waiting" value={summary.pending ?? 0} icon={IconClock} tone="blue" />
             <StatsCard label="Rejected" value={summary.rejected ?? 0} icon={IconCircleX} tone="red" />
             <StatsCard label="Completed" value={done} icon={IconCheck} tone="green" subValue={`of ${total}`} />
           </StatsGrid>
@@ -285,7 +285,6 @@ function SupervisorSchoolCapturePage() {
         <SchoolCapturePanel
           school={openSchool}
           session={payload?.session}
-          minDistance={payload?.min_correction_distance_m}
           onClose={() => setOpenId(null)}
           onSubmitted={() => load({ silent: true })}
         />

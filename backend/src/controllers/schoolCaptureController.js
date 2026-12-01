@@ -15,17 +15,10 @@
 const { z } = require('zod');
 const { query, queryOne, transaction } = require('../db/database');
 const { NotFoundError, ValidationError, ConflictError, AuthorizationError } = require('../utils/errors');
-const { distanceMeters } = require('../utils/geo');
 const { allocate } = require('../services/schoolCaptureAllocator');
 const { analyzeLocationSubmission, summariseSamples } = require('../services/captureRiskAnalyzer');
-const { insertEvents, recordEvent, requestContext } = require('../services/schoolCaptureEvents');
-const {
-  schemas: portalSchemas,
-  MIN_CORRECTION_DISTANCE_M,
-  getExternalVerification,
-  toNumber,
-  mapsUrl,
-} = require('./schoolPortalController');
+const { insertEvents, requestContext } = require('../services/schoolCaptureEvents');
+const { schemas: portalSchemas, toNumber, mapsUrl } = require('./schoolPortalController');
 
 // ============================================================================
 // VALIDATION SCHEMAS
@@ -79,35 +72,51 @@ const schemas = {
     body: z.object({ supervisor_id: z.coerce.number().int().positive('Supervisor is required') }),
   }),
 
-  submitLocation: z.object({
+  // One form: the location (GPS only) and the principal's details go in together.
+  // Which parts are needed depends on what the school still lacks - the handler
+  // decides that - but a part that is sent must be complete.
+  submitCapture: z.object({
     body: z.object({
-      proposed_latitude: z.number().min(-90, 'Latitude must be between -90 and 90').max(90, 'Latitude must be between -90 and 90'),
-      proposed_longitude: z.number().min(-180, 'Longitude must be between -180 and 180').max(180, 'Longitude must be between -180 and 180'),
-      proposed_ward: z.string().max(100).optional().nullable(),
-      proposed_address: z.string().max(1000).optional().nullable(),
-      accuracy_meters: z.number().min(0, 'GPS accuracy cannot be negative').max(100000).optional().nullable(),
-      capture_method: z.enum(['gps', 'manual']).default('gps'),
-      // The device's raw readings and clock - the evidence the risk checks run on
-      gps_samples: z
-        .array(
-          z.object({
-            latitude: z.number().min(-90).max(90),
-            longitude: z.number().min(-180).max(180),
-            accuracy_meters: z.number().min(0).max(100000).optional().nullable(),
-            altitude_meters: z.number().optional().nullable(),
-            timestamp: z.string().max(40).optional().nullable(),
-          })
-        )
-        .max(30)
-        .optional()
-        .nullable(),
-      client_timestamp: z.string().max(40).optional().nullable(),
-      note: z.string().max(500).optional().nullable(),
+      location: z
+        .object({
+          proposed_latitude: z.number().min(-90, 'Latitude must be between -90 and 90').max(90, 'Latitude must be between -90 and 90'),
+          proposed_longitude: z.number().min(-180, 'Longitude must be between -180 and 180').max(180, 'Longitude must be between -180 and 180'),
+          accuracy_meters: z
+            .number({ required_error: 'The GPS accuracy reading is missing. Record the location again.' })
+            .min(0, 'GPS accuracy cannot be negative')
+            .max(100000),
+          // The device's raw readings - proof the point was recorded, and what the risk checks run on
+          gps_samples: z
+            .array(
+              z.object({
+                latitude: z.number().min(-90).max(90),
+                longitude: z.number().min(-180).max(180),
+                accuracy_meters: z.number().min(0).max(100000).optional().nullable(),
+                altitude_meters: z.number().optional().nullable(),
+                timestamp: z.string().max(40).optional().nullable(),
+              }),
+              { required_error: 'Record the location with GPS before submitting.' }
+            )
+            .min(1, 'Record the location with GPS before submitting.')
+            .max(30),
+          client_timestamp: z.string().max(40).optional().nullable(),
+          proposed_ward: z.string({ required_error: 'Choose the ward' }).trim().min(1, 'Choose the ward').max(100),
+          proposed_address: z
+            .string({ required_error: 'Enter the address or nearest landmark' })
+            .trim()
+            .min(3, 'Enter the address or nearest landmark')
+            .max(1000),
+          capture_method: z
+            .literal('gps', {
+              errorMap: () => ({ message: 'Typed-in coordinates are not allowed. Record the location with GPS.' }),
+            })
+            .optional(),
+        })
+        .optional(),
+      // Same name/phone rules as the student principal form
+      principal: portalSchemas.portalPrincipalUpdate.shape.body.optional(),
     }),
   }),
-
-  // Same name/phone rules as the student principal form
-  submitPrincipal: portalSchemas.portalPrincipalUpdate,
 };
 
 // ============================================================================
@@ -276,11 +285,14 @@ function shapeSchool(s) {
   };
 }
 
-// Newest request per school+session for one request table - status/ids only
+// Newest request the ASSIGNED SUPERVISOR made for this school+session - status/ids
+// only. Records approved from anyone else do not count as their work, and are never
+// shown to them.
 const latestRequestSql = (table, column) => `
   (SELECT r.${column} FROM ${table} r
    WHERE r.master_school_id = a.master_school_id
      AND r.session_id = a.session_id AND r.institution_id = a.institution_id
+     AND r.submitted_by_user_id = a.supervisor_id
    ORDER BY r.created_at DESC, r.id DESC LIMIT 1)`;
 
 function deriveStatus(latestStatus, needed) {
@@ -337,8 +349,9 @@ function shapeAssignment(row) {
     // Distance of the school from THIS institution (the figure allowances use)
     distance_km: row.distance_km != null ? Number(row.distance_km) : null,
     location_category: row.location_category || null,
-    location_status: deriveStatus(row.location_status, !!row.needs_location),
-    principal_status: deriveStatus(row.principal_status, !!row.needs_principal),
+    // Every assigned school asks the supervisor for both, whatever is already on record
+    location_status: deriveStatus(row.location_status, true),
+    principal_status: deriveStatus(row.principal_status, true),
   };
 }
 
@@ -1211,41 +1224,41 @@ const getMySchools = async (req, res, next) => {
       ]);
     }
 
-    const latestBySchool = (requests) => {
-      const map = new Map();
-      for (const r of requests) if (!map.has(r.master_school_id)) map.set(r.master_school_id, r);
-      return map;
+    // The supervisor sees only their own submissions. What is already on record (or
+    // was approved from someone else) is deliberately not sent: they capture every
+    // school the same way, and the reviewer is the one told about existing records.
+    const summarise = (requests) => {
+      const mine = new Map();
+      const waiting = new Set(); // a request is awaiting review (only one can be, per school)
+      const myApproved = new Set();
+      for (const r of requests) {
+        const id = r.master_school_id;
+        if (r.status === 'pending') waiting.add(id);
+        if (!Number(r.by_me)) continue;
+        if (!mine.has(id)) mine.set(id, r); // newest first
+        if (r.status === 'approved') myApproved.add(id);
+      }
+      return { mine, waiting, myApproved };
     };
-    const latestLocation = latestBySchool(locationRequests);
-    const latestPrincipal = latestBySchool(principalRequests);
+    const location = summarise(locationRequests);
+    const principal = summarise(principalRequests);
 
     const schools = rows.map((row) => {
-      // Risk scoring is for reviewers only - a supervisor who can see what trips
-      // the checks can learn to avoid them
+      // Risk scoring and the school's data on record are for reviewers only
       const { risk_level: _risk, location_request_id: _locReq, captured_vs_record_m: _vsRecord, ...a } = shapeAssignment(row);
-      const latitude = toNumber(row.latitude);
-      const longitude = toNumber(row.longitude);
-      const hasCoordinates = latitude !== null && longitude !== null;
-      const locReq = latestLocation.get(row.master_school_id) || null;
-      const prReq = latestPrincipal.get(row.master_school_id) || null;
+      const id = row.master_school_id;
+      const locationRequired = !location.waiting.has(id) && !location.myApproved.has(id);
+      const principalRequired = !principal.waiting.has(id) && !principal.myApproved.has(id);
+      if (location.waiting.has(id)) a.location_status = 'pending';
+      if (principal.waiting.has(id)) a.principal_status = 'pending';
       return {
         ...a,
         progress: overallProgress(a),
-        current: {
-          latitude,
-          longitude,
-          maps_url: mapsUrl(latitude, longitude),
-          address: row.address || null,
-          principal_name: row.principal_name || null,
-          principal_phone: row.principal_phone || null,
-          location_verified: hasCoordinates && !!row.location_updated_at,
-        },
-        location_request: shapeRequest(locReq, 'location'),
-        principal_request: shapeRequest(prReq, 'principal'),
-        can_submit_location: !locReq || locReq.status !== 'pending',
-        can_submit_principal: !prReq || !['pending', 'approved'].includes(prReq.status),
-        // Correcting an already-verified point needs a reason, same as students
-        requires_note: hasCoordinates && !!row.location_updated_at,
+        location_request: shapeRequest(location.mine.get(id) || null, 'location'),
+        principal_request: shapeRequest(principal.mine.get(id) || null, 'principal'),
+        // The fields the single capture form must collect for this school
+        location_required: locationRequired,
+        principal_required: principalRequired,
       };
     });
 
@@ -1258,7 +1271,6 @@ const getMySchools = async (req, res, next) => {
         name: session.name,
         max_gps_accuracy_meters: session.max_gps_accuracy_meters ?? null,
       },
-      min_correction_distance_m: MIN_CORRECTION_DISTANCE_M,
       summary: {
         total: schools.length,
         not_started: count((s) => s.progress === 'not_started'),
@@ -1350,289 +1362,259 @@ async function gatherRiskEvidence({ institutionId, userId, masterSchoolId, latit
   };
 }
 
-/** POST /:institutionId/school-capture/my-schools/:assignmentId/location */
-const submitLocation = async (req, res, next) => {
+/**
+ * Check one GPS capture against the session rules and score it. Throws when it
+ * cannot be accepted; never writes.
+ */
+async function prepareLocation(req, { institutionId, assignment, session, location }) {
+  const { proposed_latitude: latitude, proposed_longitude: longitude, gps_samples: samples, client_timestamp } = location;
+
+  // Max GPS accuracy comes from the session settings
+  const maxAccuracy = session.max_gps_accuracy_meters || null;
+  const accuracy = toNumber(location.accuracy_meters);
+  if (maxAccuracy && accuracy > maxAccuracy) {
+    throw new ValidationError(
+      `Your GPS reading is only accurate to ±${Math.ceil(accuracy)} m. Move to an open place, away from buildings and trees, and record again (it must be ${maxAccuracy} m or better).`
+    );
+  }
+
+  // Whatever is already on record never blocks or questions the supervisor; the
+  // reviewer is warned when approving would change it
+  const currentLat = toNumber(assignment.latitude);
+  const currentLng = toNumber(assignment.longitude);
+  const hasCurrent = currentLat !== null && currentLng !== null;
+
+  // ---- Fraud / mistake signals (never blocking - high risk is held back from bulk approval) ----
+  const clientTime = client_timestamp && !Number.isNaN(new Date(client_timestamp).getTime()) ? new Date(client_timestamp) : null;
+  const evidence = await gatherRiskEvidence({
+    institutionId,
+    userId: req.user.id,
+    masterSchoolId: assignment.master_school_id,
+    latitude,
+    longitude,
+  });
+  const risk = analyzeLocationSubmission({
+    latitude,
+    longitude,
+    method: 'gps',
+    accuracy,
+    samples,
+    clientTimestamp: clientTime,
+    now: new Date(),
+    record: hasCurrent ? { latitude: currentLat, longitude: currentLng } : null,
+    ...evidence,
+  });
+
+  return {
+    ...location,
+    accuracy,
+    maxAccuracy,
+    clientTime,
+    risk,
+    sampleSummary: summariseSamples(samples),
+    currentLat,
+    currentLng,
+  };
+}
+
+const eventBase = (req, institutionId, assignment) => ({
+  institutionId,
+  sessionId: assignment.session_id,
+  assignmentId: assignment.id,
+  supervisorId: req.user.id,
+  actorUserId: req.user.id,
+  actorType: 'supervisor',
+  ...requestContext(req),
+});
+
+async function insertLocationCapture(conn, req, { institutionId, assignment, submitter, data }) {
+  const [inserted] = await conn.execute(
+    `INSERT INTO school_location_update_requests
+       (institution_id, session_id, institution_school_id, master_school_id, student_id,
+        submitted_by_user_id, capture_assignment_id,
+        proposed_latitude, proposed_longitude, proposed_ward, proposed_address,
+        accuracy_meters, capture_method, gps_samples, client_timestamp,
+        distance_from_record_m, risk_level, risk_flags, student_note,
+        previous_latitude, previous_longitude,
+        contributor_name, contributor_phone, ip_address, user_agent, status, created_at)
+     VALUES (?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, 'gps', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', NOW())`,
+    [
+      institutionId,
+      assignment.session_id,
+      assignment.live_institution_school_id || null,
+      assignment.master_school_id,
+      req.user.id,
+      assignment.id,
+      data.proposed_latitude,
+      data.proposed_longitude,
+      data.proposed_ward,
+      data.proposed_address,
+      data.accuracy,
+      JSON.stringify(data.gps_samples),
+      data.clientTime,
+      data.risk.distance_from_record_m,
+      data.risk.level,
+      JSON.stringify(data.risk.flags),
+      null, // student_note: supervisors are not asked for one
+      data.currentLat,
+      data.currentLng,
+      submitter?.name || null,
+      submitter?.phone || null,
+      req.ip || null,
+      req.get('user-agent') || null,
+    ]
+  );
+
+  const readings = data.sampleSummary.count;
+  return {
+    ...eventBase(req, institutionId, assignment),
+    eventType: 'location_submitted',
+    requestType: 'location',
+    requestId: inserted.insertId,
+    summary: `Location recorded by GPS (±${Math.round(data.accuracy)} m, ${readings} reading${readings === 1 ? '' : 's'})`,
+    metadata: {
+      latitude: data.proposed_latitude,
+      longitude: data.proposed_longitude,
+      maps_url: mapsUrl(data.proposed_latitude, data.proposed_longitude),
+      capture_method: 'gps',
+      accuracy_meters: data.accuracy,
+      max_gps_accuracy_meters: data.maxAccuracy,
+      samples: data.sampleSummary,
+      distance_from_record_m: data.risk.distance_from_record_m,
+      previous_latitude: data.currentLat,
+      previous_longitude: data.currentLng,
+      risk_level: data.risk.level,
+      risk_flags: data.risk.flags,
+      device_clock: data.clientTime ? data.clientTime.toISOString() : null,
+    },
+  };
+}
+
+async function insertPrincipalCapture(conn, req, { institutionId, assignment, submitter, master, principal }) {
+  const { proposed_principal_name: name, proposed_principal_phone: phone } = principal;
+  const [inserted] = await conn.execute(
+    `INSERT INTO school_principal_update_requests
+       (institution_id, session_id, institution_school_id, master_school_id,
+        submitted_by_user_id, capture_assignment_id,
+        proposed_principal_name, proposed_principal_phone,
+        previous_principal_name, previous_principal_phone,
+        contributor_name, contributor_phone, ip_address, user_agent, status, created_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', NOW())`,
+    [
+      institutionId,
+      assignment.session_id,
+      assignment.live_institution_school_id || null,
+      assignment.master_school_id,
+      req.user.id,
+      assignment.id,
+      name,
+      phone,
+      master?.principal_name || null,
+      master?.principal_phone || null,
+      submitter?.name || null,
+      submitter?.phone || null,
+      req.ip || null,
+      req.get('user-agent') || null,
+    ]
+  );
+
+  return {
+    ...eventBase(req, institutionId, assignment),
+    eventType: 'principal_submitted',
+    requestType: 'principal',
+    requestId: inserted.insertId,
+    summary: 'Principal details submitted',
+    metadata: {
+      principal_name: name,
+      principal_phone: phone,
+      previous_principal_name: master?.principal_name || null,
+      previous_principal_phone: master?.principal_phone || null,
+      // Typing the phone number already on file again is a copy, not a capture
+      unchanged: master?.principal_phone === phone && (master?.principal_name || '').toUpperCase() === name,
+    },
+  };
+}
+
+/**
+ * POST /:institutionId/school-capture/my-schools/:assignmentId/capture
+ * The single capture form. Everything the school still needs must be present, and
+ * it is saved all together or not at all.
+ */
+const submitCapture = async (req, res, next) => {
   try {
     const { institutionId, assignment } = await loadOwnAssignment(req);
-    const {
-      proposed_latitude,
-      proposed_longitude,
-      proposed_ward,
-      proposed_address,
-      accuracy_meters,
-      capture_method,
-      gps_samples,
-      client_timestamp,
-      note,
-    } = req.body;
+    const { location, principal } = req.body;
 
     const session = await getSessionById(institutionId, assignment.session_id);
     if (!session) throw new NotFoundError('Session not found');
 
-    const pending = await queryOne(
-      `SELECT id, submitted_by_user_id FROM school_location_update_requests
-       WHERE master_school_id = ? AND session_id = ? AND institution_id = ? AND status = 'pending'
-       ORDER BY created_at DESC LIMIT 1`,
-      [assignment.master_school_id, assignment.session_id, institutionId]
+    // A part is finished only while a request is awaiting review (one per school) or
+    // once THIS supervisor's own submission was approved. Records already approved
+    // from anyone else never stop a capture - the reviewer is told about them instead.
+    const scope = [assignment.master_school_id, assignment.session_id, institutionId, req.user.id];
+    const done = await queryOne(
+      `SELECT
+         EXISTS (SELECT 1 FROM school_location_update_requests
+                 WHERE master_school_id = ? AND session_id = ? AND institution_id = ?
+                   AND (status = 'pending' OR (status = 'approved' AND submitted_by_user_id = ?))) AS location_done,
+         EXISTS (SELECT 1 FROM school_principal_update_requests
+                 WHERE master_school_id = ? AND session_id = ? AND institution_id = ?
+                   AND (status = 'pending' OR (status = 'approved' AND submitted_by_user_id = ?))) AS principal_done`,
+      [...scope, ...scope]
     );
-    if (pending) {
-      throw new ValidationError(
-        Number(pending.submitted_by_user_id) === Number(req.user.id)
-          ? 'You already have a location awaiting review for this school'
-          : 'A location for this school is already awaiting review'
-      );
+    const locationRequired = !Number(done.location_done);
+    const principalRequired = !Number(done.principal_done);
+
+    if (!locationRequired && !principalRequired) {
+      throw new ValidationError('Everything for this school has already been submitted.');
+    }
+    if (locationRequired && !location) throw new ValidationError('Record the school location before submitting.');
+    if (principalRequired && !principal) {
+      throw new ValidationError("Enter the principal's name and phone number before submitting.");
     }
 
-    // Max GPS accuracy comes from the session settings. A GPS reading must carry
-    // its accuracy whenever a limit is set - otherwise omitting it would skip the check.
-    const maxAccuracy = session.max_gps_accuracy_meters || null;
-    const accuracy = toNumber(accuracy_meters);
-    if (capture_method === 'gps' && maxAccuracy) {
-      if (accuracy === null) {
-        throw new ValidationError('The GPS accuracy reading is missing. Record the location again.');
-      }
-      if (accuracy > maxAccuracy) {
-        throw new ValidationError(
-          `Your GPS reading is only accurate to ±${Math.round(accuracy)} m. Move outdoors, away from buildings, and try again (max ±${maxAccuracy} m).`
-        );
-      }
-    }
-
-    // Correcting a point that is already verified needs a reason and a real move
-    const currentLat = toNumber(assignment.latitude);
-    const currentLng = toNumber(assignment.longitude);
-    const hasCurrent = currentLat !== null && currentLng !== null;
-    const trimmedNote = typeof note === 'string' ? note.trim() : '';
-
-    const approvedThisSession = await queryOne(
-      `SELECT id FROM school_location_update_requests
-       WHERE master_school_id = ? AND session_id = ? AND institution_id = ? AND status = 'approved' LIMIT 1`,
-      [assignment.master_school_id, assignment.session_id, institutionId]
-    );
-    const external = approvedThisSession
-      ? null
-      : await getExternalVerification(assignment.master_school_id, assignment.live_institution_school_id);
-    const verified = !!approvedThisSession || !!external || !!assignment.location_updated_at;
-
-    if (verified && hasCurrent) {
-      if (trimmedNote.length < 10) {
-        throw new ValidationError(
-          'This school already has a verified location. Please explain why it needs to be corrected (at least 10 characters).'
-        );
-      }
-      const moved = distanceMeters(currentLat, currentLng, proposed_latitude, proposed_longitude);
-      if (moved !== null && moved < MIN_CORRECTION_DISTANCE_M) {
-        throw new ValidationError(
-          `The location on record is already within ${Math.round(moved)} m of the coordinates you submitted, so no correction is needed.`
-        );
-      }
-    }
-
+    const data = locationRequired ? await prepareLocation(req, { institutionId, assignment, session, location }) : null;
+    const master = principalRequired
+      ? await queryOne('SELECT principal_name, principal_phone FROM master_schools WHERE id = ?', [assignment.master_school_id])
+      : null;
     const submitter = await getSubmitter(req.user.id);
+    const context = { institutionId, assignment, submitter };
 
-    // ---- Fraud / mistake signals (never blocking - high risk is held back from bulk approval) ----
-    const samples = capture_method === 'gps' ? gps_samples || [] : [];
-    const clientTime = client_timestamp && !Number.isNaN(new Date(client_timestamp).getTime()) ? new Date(client_timestamp) : null;
-    const evidence = await gatherRiskEvidence({
-      institutionId,
-      userId: req.user.id,
-      masterSchoolId: assignment.master_school_id,
-      latitude: proposed_latitude,
-      longitude: proposed_longitude,
-    });
-    const risk = analyzeLocationSubmission({
-      latitude: proposed_latitude,
-      longitude: proposed_longitude,
-      method: capture_method,
-      accuracy,
-      samples,
-      clientTimestamp: clientTime,
-      now: new Date(),
-      record: hasCurrent ? { latitude: currentLat, longitude: currentLng } : null,
-      ...evidence,
-    });
-    const sampleSummary = summariseSamples(samples);
-
-    let insertedId = null;
     try {
-      const inserted = await query(
-        `INSERT INTO school_location_update_requests
-           (institution_id, session_id, institution_school_id, master_school_id, student_id,
-            submitted_by_user_id, capture_assignment_id,
-            proposed_latitude, proposed_longitude, proposed_ward, proposed_address,
-            accuracy_meters, capture_method, gps_samples, client_timestamp,
-            distance_from_record_m, risk_level, risk_flags, student_note,
-            previous_latitude, previous_longitude,
-            contributor_name, contributor_phone, ip_address, user_agent, status, created_at)
-         VALUES (?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', NOW())`,
-        [
-          institutionId,
-          assignment.session_id,
-          assignment.live_institution_school_id || null,
-          assignment.master_school_id,
-          req.user.id,
-          assignment.id,
-          proposed_latitude,
-          proposed_longitude,
-          proposed_ward || null,
-          proposed_address || null,
-          capture_method === 'gps' ? accuracy : null,
-          capture_method,
-          samples.length ? JSON.stringify(samples) : null,
-          clientTime,
-          risk.distance_from_record_m,
-          risk.level,
-          JSON.stringify(risk.flags),
-          trimmedNote || null,
-          currentLat,
-          currentLng,
-          submitter?.name || null,
-          submitter?.phone || null,
-          req.ip || null,
-          req.get('user-agent') || null,
-        ]
-      );
-      insertedId = inserted.insertId;
+      await transaction(async (conn) => {
+        const events = [];
+        if (data) events.push(await insertLocationCapture(conn, req, { ...context, data }));
+        if (principalRequired) events.push(await insertPrincipalCapture(conn, req, { ...context, master, principal }));
+        await insertEvents(conn, events);
+      });
     } catch (error) {
-      // Two submitters can race the same school; the unique pending key wins
+      // Someone else submitted this school in the same moment; the unique pending key wins
       if (error?.code === 'ER_DUP_ENTRY') {
-        throw new ValidationError('A location for this school is already awaiting review');
+        throw new ValidationError('This school was just submitted by someone else. Close it and open it again.');
       }
       throw error;
     }
 
-    await recordEvent({
-      institutionId,
-      sessionId: assignment.session_id,
-      assignmentId: assignment.id,
-      supervisorId: req.user.id,
-      actorUserId: req.user.id,
-      actorType: 'supervisor',
-      eventType: 'location_submitted',
-      requestType: 'location',
-      requestId: insertedId,
-      summary:
-        capture_method === 'gps'
-          ? `Location recorded by GPS${accuracy !== null ? ` (±${Math.round(accuracy)} m, ${sampleSummary.count} reading${sampleSummary.count === 1 ? '' : 's'})` : ''}`
-          : 'Location typed in manually',
-      metadata: {
-        latitude: proposed_latitude,
-        longitude: proposed_longitude,
-        maps_url: mapsUrl(proposed_latitude, proposed_longitude),
-        capture_method,
-        accuracy_meters: capture_method === 'gps' ? accuracy : null,
-        max_gps_accuracy_meters: maxAccuracy,
-        samples: sampleSummary,
-        distance_from_record_m: risk.distance_from_record_m,
-        previous_latitude: currentLat,
-        previous_longitude: currentLng,
-        risk_level: risk.level,
-        risk_flags: risk.flags,
-        device_clock: clientTime ? clientTime.toISOString() : null,
-        had_note: !!trimmedNote,
-      },
-      ...requestContext(req),
-    });
-
     res.status(201).json({
       success: true,
-      message: 'Location submitted. The TP unit will review it.',
+      message: 'Sent for approval. Thank you.',
+      data: { location: !!data, principal: principalRequired },
     });
   } catch (error) {
     next(error);
   }
 };
 
-/** POST /:institutionId/school-capture/my-schools/:assignmentId/principal */
-const submitPrincipal = async (req, res, next) => {
-  try {
-    const { institutionId, assignment } = await loadOwnAssignment(req);
-    const { proposed_principal_name, proposed_principal_phone } = req.body;
-
-    const existing = await queryOne(
-      `SELECT id, status FROM school_principal_update_requests
-       WHERE master_school_id = ? AND session_id = ? AND institution_id = ? AND status IN ('pending', 'approved')
-       ORDER BY created_at DESC LIMIT 1`,
-      [assignment.master_school_id, assignment.session_id, institutionId]
-    );
-    if (existing) {
-      throw new ValidationError(
-        existing.status === 'pending'
-          ? 'Principal details for this school are already awaiting review'
-          : 'Principal details have already been approved for this school in this session'
-      );
-    }
-
-    const master = await queryOne(
-      `SELECT principal_name, principal_phone FROM master_schools WHERE id = ?`,
-      [assignment.master_school_id]
-    );
-    const submitter = await getSubmitter(req.user.id);
-
-    let principalRequestId = null;
-    try {
-      const inserted = await query(
-        `INSERT INTO school_principal_update_requests
-           (institution_id, session_id, institution_school_id, master_school_id,
-            submitted_by_user_id, capture_assignment_id,
-            proposed_principal_name, proposed_principal_phone,
-            previous_principal_name, previous_principal_phone,
-            contributor_name, contributor_phone, ip_address, user_agent, status, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', NOW())`,
-        [
-          institutionId,
-          assignment.session_id,
-          assignment.live_institution_school_id || null,
-          assignment.master_school_id,
-          req.user.id,
-          assignment.id,
-          proposed_principal_name,
-          proposed_principal_phone,
-          master?.principal_name || null,
-          master?.principal_phone || null,
-          submitter?.name || null,
-          submitter?.phone || null,
-          req.ip || null,
-          req.get('user-agent') || null,
-        ]
-      );
-      principalRequestId = inserted.insertId;
-    } catch (error) {
-      if (error?.code === 'ER_DUP_ENTRY') {
-        throw new ValidationError('Principal details for this school are already awaiting review');
-      }
-      throw error;
-    }
-
-    await recordEvent({
-      institutionId,
-      sessionId: assignment.session_id,
-      assignmentId: assignment.id,
-      supervisorId: req.user.id,
-      actorUserId: req.user.id,
-      actorType: 'supervisor',
-      eventType: 'principal_submitted',
-      requestType: 'principal',
-      requestId: principalRequestId,
-      summary: 'Principal details submitted',
-      metadata: {
-        principal_name: proposed_principal_name,
-        principal_phone: proposed_principal_phone,
-        previous_principal_name: master?.principal_name || null,
-        previous_principal_phone: master?.principal_phone || null,
-        // Typing the phone number already on file again is a copy, not a capture
-        unchanged: master?.principal_phone === proposed_principal_phone && (master?.principal_name || '').toUpperCase() === proposed_principal_name,
-      },
-      ...requestContext(req),
-    });
-
-    res.status(201).json({
-      success: true,
-      message: 'Principal details submitted. The TP unit will review them.',
-    });
-  } catch (error) {
-    next(error);
-  }
+/**
+ * The separate location and principal endpoints are gone. A page left open from
+ * before the update still calls them, so say plainly what to do.
+ */
+const retiredSubmit = (req, res) => {
+  res.status(410).json({
+    success: false,
+    message: 'This page has been updated. Close it, open School Capture again, and send everything on the one form.',
+    errorCode: 'PAGE_OUTDATED',
+  });
 };
 
 module.exports = {
@@ -1652,8 +1634,8 @@ module.exports = {
   rollbackBatch,
   // Supervisor
   getMySchools,
-  submitLocation,
-  submitPrincipal,
+  submitCapture,
+  retiredSubmit,
   // Exposed for tests
   computeNeeds,
   overallProgress,

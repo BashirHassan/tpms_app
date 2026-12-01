@@ -3,13 +3,11 @@
  */
 
 import { cn } from '../../utils/helpers';
-import { formatCoords } from '../../utils/schoolLocation';
 import { StatusBadge } from './captureShared';
-import { IconChevronRight, IconMapPin, IconUser } from '@tabler/icons-react';
+import { IconChevronRight } from '@tabler/icons-react';
 
 export default function SchoolCaptureRow({ school, onOpen }) {
-  const { current = {} } = school;
-  const actionable = school.can_submit_location || school.can_submit_principal;
+  const actionable = school.location_required || school.principal_required;
   const place = [school.ward, school.lga].filter(Boolean).join(', ');
 
   return (
@@ -29,31 +27,9 @@ export default function SchoolCaptureRow({ school, onOpen }) {
             <p className="mt-1 text-xs text-gray-500">Not on your institution&apos;s school list</p>
           )}
           <div className="mt-2 flex flex-wrap gap-1.5">
-            {school.needs_location && <StatusBadge prefix="Location" status={school.location_status} />}
-            {school.needs_principal && <StatusBadge prefix="Principal" status={school.principal_status} />}
-            {!school.needs_location && !school.needs_principal && (
-              <StatusBadge prefix="Location" status={school.location_status} />
-            )}
+            <StatusBadge prefix="Location" status={school.location_status} />
+            <StatusBadge prefix="Principal" status={school.principal_status} />
           </div>
-          {(current.latitude != null || current.principal_name) && (
-            <div className="mt-2 space-y-0.5 text-xs text-gray-600">
-              {current.latitude != null && (
-                <p className="flex items-center gap-1.5">
-                  <IconMapPin className="h-3.5 w-3.5 shrink-0 text-gray-400" />
-                  <span className="break-all">{formatCoords(current.latitude, current.longitude, 5)}</span>
-                </p>
-              )}
-              {current.principal_name && (
-                <p className="flex items-center gap-1.5">
-                  <IconUser className="h-3.5 w-3.5 shrink-0 text-gray-400" />
-                  <span className="break-words">
-                    {current.principal_name}
-                    {current.principal_phone && ` · ${current.principal_phone}`}
-                  </span>
-                </p>
-              )}
-            </div>
-          )}
         </div>
         <span
           className={cn(

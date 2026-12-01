@@ -120,6 +120,15 @@ export function formatCoords(latitude, longitude, precision = 6) {
  */
 export function accuracyBand(accuracyMeters, maxAllowed) {
   if (accuracyMeters === null || accuracyMeters === undefined) return null;
+  // The session limit comes first: a reading over it will be refused by the server,
+  // however good it looks in absolute terms (limits can be tighter than 20 m)
+  if (maxAllowed && accuracyMeters > maxAllowed) {
+    return {
+      level: 'poor',
+      label: 'Too imprecise',
+      className: 'bg-red-50 border-red-200 text-red-800',
+    };
+  }
   if (accuracyMeters <= 20) {
     return {
       level: 'excellent',
@@ -127,16 +136,9 @@ export function accuracyBand(accuracyMeters, maxAllowed) {
       className: 'bg-green-50 border-green-200 text-green-800',
     };
   }
-  if (!maxAllowed || accuracyMeters <= maxAllowed) {
-    return {
-      level: 'acceptable',
-      label: 'Good enough',
-      className: 'bg-amber-50 border-amber-200 text-amber-800',
-    };
-  }
   return {
-    level: 'poor',
-    label: 'Too imprecise',
-    className: 'bg-red-50 border-red-200 text-red-800',
+    level: 'acceptable',
+    label: 'Good enough',
+    className: 'bg-amber-50 border-amber-200 text-amber-800',
   };
 }

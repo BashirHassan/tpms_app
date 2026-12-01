@@ -9,7 +9,9 @@ export const STATUS_META = {
 };
 
 export function errorMessage(err, fallback) {
-  return err?.response?.data?.message || fallback;
+  const data = err?.response?.data;
+  // Validation failures say "Validation failed" at the top; the useful words are in the first error
+  return data?.errors?.[0]?.message || data?.message || fallback;
 }
 
 export const RISK_LABELS = { none: 'Clear', medium: 'Review', high: 'High risk' };

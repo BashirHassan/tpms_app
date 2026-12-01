@@ -48,16 +48,13 @@ router.post(`${base}/batches/:batchId/rollback`, ...admin, controller.rollbackBa
 
 router.get(`${base}/my-schools`, ...supervisor, controller.getMySchools);
 router.post(
-  `${base}/my-schools/:assignmentId/location`,
+  `${base}/my-schools/:assignmentId/capture`,
   ...supervisor,
-  validate(controller.schemas.submitLocation),
-  controller.submitLocation
+  validate(controller.schemas.submitCapture),
+  controller.submitCapture
 );
-router.post(
-  `${base}/my-schools/:assignmentId/principal`,
-  ...supervisor,
-  validate(controller.schemas.submitPrincipal),
-  controller.submitPrincipal
-);
+// Retired: location and principal are now one form. Kept only to tell stale pages to reload.
+router.post(`${base}/my-schools/:assignmentId/location`, ...supervisor, controller.retiredSubmit);
+router.post(`${base}/my-schools/:assignmentId/principal`, ...supervisor, controller.retiredSubmit);
 
 module.exports = router;
