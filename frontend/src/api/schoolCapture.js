@@ -17,7 +17,8 @@
  *                       School = { id, name, code, state, lga, ward, needs_location, needs_principal }
  *  - execute          -> 201, data: { batch_id, assigned_count, unassigned_count, supervisor_count, warnings }
  *  - getAssignments   -> data: [Assignment], pagination, supervisors: [Summary], session
- *  - getMySchools     -> data: [MySchool], session: { id, name, max_gps_accuracy_meters }, min_correction_distance_m, summary
+ *  - getMySchools     -> data: [MySchool], session: { id, name, max_gps_accuracy_meters }, summary,
+ *                        help_contact: { name, phone } | null
  */
 
 import apiClient, { getCurrentInstitutionId } from './client';

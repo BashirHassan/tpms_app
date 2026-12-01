@@ -1185,6 +1185,26 @@ function shapeRequest(row, kind) {
 }
 
 /**
+ * Who this institution's supervisors call for help, kept in the feature's settings
+ * for that institution: {"help_contact": {"name": "...", "phone": "..."}}.
+ * Null unless both are set.
+ */
+async function getHelpContact(institutionId) {
+  const row = await queryOne(
+    `SELECT ift.settings
+     FROM institution_feature_toggles ift
+     JOIN feature_toggles ft ON ft.id = ift.feature_toggle_id
+     WHERE ift.institution_id = ? AND ft.feature_key = 'school_data_capture'`,
+    [institutionId]
+  );
+  const contact = parseJson(row?.settings)?.help_contact;
+  const text = (v) => (typeof v === 'string' ? v.trim() : '');
+  const name = text(contact?.name);
+  const phone = text(contact?.phone);
+  return name && phone ? { name, phone } : null;
+}
+
+/**
  * GET /:institutionId/school-capture/my-schools?session_id
  * EVERY school allocated to the calling supervisor, with current data and the
  * state of any request already filed for it.
@@ -1263,9 +1283,11 @@ const getMySchools = async (req, res, next) => {
     });
 
     const count = (pred) => schools.filter(pred).length;
+    const helpContact = await getHelpContact(institutionId);
     res.json({
       success: true,
       data: schools,
+      help_contact: helpContact,
       session: {
         id: session.id,
         name: session.name,

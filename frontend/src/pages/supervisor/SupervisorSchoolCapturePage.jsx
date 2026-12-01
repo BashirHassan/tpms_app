@@ -6,10 +6,11 @@
  */
 
 import { useCallback, useEffect, useMemo, useState } from 'react';
+import { Link } from 'react-router-dom';
 import { schoolCaptureApi } from '../../api/schoolCapture';
 import { useToast } from '../../context/ToastContext';
 import { Card, CardContent } from '../../components/ui/Card';
-import { Button } from '../../components/ui/Button';
+import { Button, buttonVariants } from '../../components/ui/Button';
 import { Input } from '../../components/ui/Input';
 import { StatsCard, StatsGrid } from '../../components/ui/StatsCard';
 import { Skeleton } from '../../components/ui/Skeleton';
@@ -23,6 +24,7 @@ import {
   IconChevronDown,
   IconClock,
   IconCircleX,
+  IconHelpCircle,
   IconPlayerPlay,
   IconRefresh,
   IconSchool,
@@ -190,6 +192,17 @@ function SupervisorSchoolCapturePage() {
           <IconRefresh className={cn('h-4 w-4', refreshing && 'animate-spin')} />
         </Button>
       </div>
+
+      <Link
+        to="/admin/school-capture/help"
+        className={cn(
+          buttonVariants({ variant: 'outline', size: 'lg' }),
+          'h-12 w-full gap-2 border-primary-600 bg-white text-primary-700'
+        )}
+      >
+        <IconHelpCircle className="h-5 w-5" />
+        How to record location
+      </Link>
 
       {schools.length === 0 ? (
         <StateCard icon={IconSchool} title="No schools assigned yet">
